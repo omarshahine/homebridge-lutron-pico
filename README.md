@@ -145,6 +145,15 @@ npm test           # vitest
 npm run lint
 ```
 
+To run the plugin in a local Homebridge that reloads on changes, put a `config.json` in `~/.homebridge-dev` and run `npm run watch`. It links the plugin into your global npm prefix.
+
+Homebridge UI X is optional and is not a dev dependency. Its install script downloads an FFmpeg binary, and Homebridge hosts install dev dependencies when they build this plugin from GitHub. You only need it to try the pairing screen or to use a dev config that has the `config` platform. Install it globally (5.31.0 or newer), then start it in a second terminal next to `npm run watch`:
+
+```sh
+npm install -g 'homebridge-config-ui-x@^5.31.0'
+node "$(npm root -g)/homebridge-config-ui-x/dist/bin/standalone.js" -U ~/.homebridge-dev
+```
+
 The filter logic lives in `src/picoFilter.ts` with unit tests in `src/picoFilter.test.ts`. The bridge / device / button wiring lives in `src/PicoRemote.ts` and `src/platform.ts`.
 
 ## Credits
