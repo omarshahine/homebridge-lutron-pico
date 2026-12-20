@@ -24,6 +24,7 @@ This is a Homebridge plugin that provides HomeKit integration for Lutron Caseta 
 ### Development Workflow
 - Development mode: `npm run watch` -- builds and runs with nodemon, links plugin locally
 - IMPORTANT: `npm run watch` requires a proper Homebridge development environment and will try to start Homebridge
+- Homebridge UI X is an optional global install (5.31.0 or newer) for testing the pairing screen; see Development in README.md. Do NOT add it to `devDependencies`: production GitHub installs would download its FFmpeg binary
 - Copy UI files: `npm run plugin-ui` -- copies HTML files to dist directory
 - ALWAYS run `npm run build` before testing changes
 - ALWAYS run `npm run lint` before committing

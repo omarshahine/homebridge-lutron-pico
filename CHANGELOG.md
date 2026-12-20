@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+### Changed
+
+- `homebridge-config-ui-x` is no longer a dev dependency, so installing from
+  GitHub no longer pulls in its dependency tree (including axios). To use it for
+  local development, see Development in the README.
+
 ## 1.0.1 - 2026-10-17
 
 ### Fixed
