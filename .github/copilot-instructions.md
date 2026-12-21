@@ -94,7 +94,7 @@ Both must pass for PRs to be merged. The workflow runs on pushes to 'latest' bra
 ### Key Dependencies
 - `lutron-leap` ^3.4.2 -- Core LEAP protocol library for bridge communication
 - `@homebridge/plugin-ui-utils` ^2.0.1 -- Homebridge UI framework
-- `node-forge` ^1.3.1 -- Cryptography for certificate handling
+- `node-forge` ^1.4.5 -- Cryptography for certificate handling
 - `typed-emitter` ^2.1.0 -- TypeScript event emitter
 
 ### Development Dependencies

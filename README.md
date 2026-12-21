@@ -147,6 +147,8 @@ npm run lint
 
 To run the plugin in a local Homebridge that reloads on changes, put a `config.json` in `~/.homebridge-dev` and run `npm run watch`. It links the plugin into your global npm prefix.
 
+`npm run watch` copies `src/homebridge-ui/public/index.html` only when it starts. After you edit that file, run `npm run plugin-ui`, then refresh the page.
+
 Homebridge UI X is optional and is not a dev dependency. Its install script downloads an FFmpeg binary, and Homebridge hosts install dev dependencies when they build this plugin from GitHub. You only need it to try the pairing screen or to use a dev config that has the `config` platform. Install it globally (5.31.0 or newer), then start it in a second terminal next to `npm run watch`:
 
 ```sh

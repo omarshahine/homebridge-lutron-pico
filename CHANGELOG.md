@@ -13,6 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   GitHub no longer pulls in its dependency tree (including axios). To use it for
   local development, see Development in the README.
 
+### Fixed
+
+- Pairing now reports the real error if key generation fails. Before, the error
+  was dropped and pairing failed later with an unrelated message.
+
+### Security
+
+- `node-forge` is now 1.4.5 or newer, which fixes the published advisories
+  against 1.4.0. The plugin uses it to create the pairing key and certificate
+  request.
+
 ## 1.0.1 - 2026-10-17
 
 ### Fixed

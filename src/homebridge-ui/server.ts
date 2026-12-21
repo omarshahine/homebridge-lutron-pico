@@ -1,6 +1,7 @@
 import { HomebridgePluginUiServer } from '@homebridge/plugin-ui-utils'
 import { BridgeFinder, LeapClient, PairingClient } from 'lutron-leap'
-import forge from 'node-forge'
+
+import { createPairingRequest } from './pairingRequest.js'
 
 interface Secrets {
   ca: string
@@ -96,26 +97,7 @@ class PluginUiServer extends HomebridgePluginUiServer {
       throw e
     }
 
-    const keys = await new Promise<forge.pki.KeyPair>((resolve, reject) => {
-      forge.pki.rsa.generateKeyPair({ bits: 2048 }, (err, keyPair) => {
-        if (err !== undefined) {
-          resolve(keyPair)
-        } else {
-          reject(err)
-        }
-      })
-    })
-
-    const csr = forge.pki.createCertificationRequest()
-    csr.publicKey = keys.publicKey
-    csr.setSubject([
-      {
-        name: 'commonName',
-        value: 'homebridge-lutron-caseta-leap',
-      },
-    ])
-    csr.sign(keys.privateKey as forge.pki.rsa.PrivateKey)
-    const csrText = forge.pki.certificationRequestToPem(csr)
+    const { keyPem, csrPem } = await createPairingRequest()
 
     let certResult
     try {
@@ -127,7 +109,7 @@ class PluginUiServer extends HomebridgePluginUiServer {
           resolve(response)
         })
 
-        client.requestPair(csrText)
+        client.requestPair(csrPem)
       })
 
       if (certResult.Header.StatusCode !== '200 OK') {
@@ -146,7 +128,7 @@ class PluginUiServer extends HomebridgePluginUiServer {
         bridgeid,
         ca: certResult.Body.SigningResult.RootCertificate,
         cert: certResult.Body.SigningResult.Certificate,
-        key: forge.pki.privateKeyToPem(keys.privateKey),
+        key: keyPem,
       },
     })
   }
