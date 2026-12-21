@@ -1,3 +1,4 @@
+import { createPublicKey } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 
 import forge from 'node-forge'
@@ -12,6 +13,7 @@ const fake = vi.hoisted(() => ({
   leapArgs: [] as unknown[],
   accessResponse: {} as any,
   certResponse: {} as any,
+  pairRequests: [] as unknown[][],
 }))
 
 // The real base class talks to the Homebridge UI over IPC.
@@ -47,7 +49,8 @@ vi.mock('lutron-leap', () => ({
       setTimeout(() => this.emit('message', fake.accessResponse), 0)
     }
 
-    requestPair() {
+    requestPair(...args: unknown[]) {
+      fake.pairRequests.push(args)
       setTimeout(() => this.emit('message', fake.certResponse), 0)
     }
   },
@@ -89,6 +92,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   fake.events.length = 0
+  fake.pairRequests.length = 0
   fake.leapConnect = async () => {}
   fake.accessResponse = { Header: { StatusCode: '200 OK' }, Body: { Status: { Permissions: ['Public', 'PhysicalAccess'] } } }
   fake.certResponse = {
@@ -128,6 +132,27 @@ describe('/associate', () => {
     expect(associated.secrets.key).toMatch(/^-----BEGIN RSA PRIVATE KEY-----/)
     expect(eventsNamed('toast').length).toBeGreaterThan(0)
     expectNoCredentials(fake.events.filter(e => e.event !== 'associated'))
+  })
+
+  it('sends the bridge a signed request for the saved key, and never the key', async () => {
+    await fake.handlers['/associate'](target)
+
+    expect(fake.pairRequests).toHaveLength(1)
+    expect(fake.pairRequests[0]).toHaveLength(1)
+    const sent = fake.pairRequests[0][0] as string
+    const savedKey: string = eventsNamed('associated')[0].secrets.key
+
+    // Exactly one PEM block, and it is a certificate request.
+    expect(sent.match(/-----BEGIN [^-]+-----/g)).toEqual(['-----BEGIN CERTIFICATE REQUEST-----'])
+    expect(sent).not.toContain('PRIVATE KEY')
+    for (const line of savedKey.split(/\r?\n/).filter(l => l.length > 20 && !l.startsWith('-----'))) {
+      expect(sent).not.toContain(line)
+    }
+
+    const csr = forge.pki.certificationRequestFromPem(sent)
+    expect(csr.verify()).toBe(true)
+    const requested = createPublicKey(forge.pki.publicKeyToPem(csr.publicKey!))
+    expect(requested.equals(createPublicKey(savedKey))).toBe(true)
   })
 
   it('reports only the status when the bridge refuses the request', async () => {
