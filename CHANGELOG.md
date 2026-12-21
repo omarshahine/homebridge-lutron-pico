@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Pairing now reports the real error if key generation fails. Before, the error
   was dropped and pairing failed later with an unrelated message.
+- The pairing result message no longer includes credential data.
 
 ### Security
 
