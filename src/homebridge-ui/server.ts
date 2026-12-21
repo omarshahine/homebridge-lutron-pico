@@ -1,6 +1,7 @@
 import { HomebridgePluginUiServer } from '@homebridge/plugin-ui-utils'
 import { BridgeFinder, LeapClient, PairingClient } from 'lutron-leap'
-import forge from 'node-forge'
+
+import { createPairingRequest } from './pairingRequest.js'
 
 interface Secrets {
   ca: string
@@ -41,8 +42,7 @@ class PluginUiServer extends HomebridgePluginUiServer {
   }
 
   async doConnect({ secrets, bridgeid, ipAddr }: ConnectParams): Promise<void> {
-    // console.log('Got request to connect', bridgeid, 'at', ipAddr, ' with secrets', JSON.stringify(secrets))
-    this.pushEvent('toast', { message: `Got request to connect ${bridgeid} at ${ipAddr} with secrets ${JSON.stringify(secrets)}` })
+    this.pushEvent('toast', { message: `Got request to connect ${bridgeid} at ${ipAddr}` })
     try {
       const client = new LeapClient(ipAddr, 8081, secrets.ca, secrets.key, secrets.cert)
       await client.connect()
@@ -75,8 +75,7 @@ class PluginUiServer extends HomebridgePluginUiServer {
       await new Promise<void>((resolve, reject) => {
         const t = setTimeout(() => reject(new Error('timed out')), 30000)
         client.once('message', (response) => {
-          // console.log('got message', response)
-          this.pushEvent('toast', { message: `got message ${response}` })
+          this.pushEvent('toast', { message: 'got pairing response' })
           const res = response as { Body: { Status: { Permissions: string[] } } }
           if (res.Body.Status.Permissions.includes('PhysicalAccess')) {
             // console.log('Physical access confirmed')
@@ -84,9 +83,8 @@ class PluginUiServer extends HomebridgePluginUiServer {
             clearTimeout(t)
             resolve()
           } else {
-            // console.log('unexpected pairing result', response)
-            this.pushEvent('toast', { message: `unexpected pairing result, ${response}` })
-            reject(response)
+            clearTimeout(t)
+            reject(new Error('unexpected pairing result'))
           }
         })
       })
@@ -96,42 +94,24 @@ class PluginUiServer extends HomebridgePluginUiServer {
       throw e
     }
 
-    const keys = await new Promise<forge.pki.KeyPair>((resolve, reject) => {
-      forge.pki.rsa.generateKeyPair({ bits: 2048 }, (err, keyPair) => {
-        if (err !== undefined) {
-          resolve(keyPair)
-        } else {
-          reject(err)
-        }
-      })
-    })
-
-    const csr = forge.pki.createCertificationRequest()
-    csr.publicKey = keys.publicKey
-    csr.setSubject([
-      {
-        name: 'commonName',
-        value: 'homebridge-lutron-caseta-leap',
-      },
-    ])
-    csr.sign(keys.privateKey as forge.pki.rsa.PrivateKey)
-    const csrText = forge.pki.certificationRequestToPem(csr)
+    const { keyPem, csrPem } = await createPairingRequest()
 
     let certResult
     try {
       certResult = await new Promise<any>((resolve, reject) => {
         const t = setTimeout(() => reject(new Error('CSR response timed out')), 5000)
         client.once('message', (response) => {
-          // console.log('got cert request result', JSON.stringify(response))
-          this.pushEvent('toast', { message: `got cert request result ${JSON.stringify(response)}, ${t}` })
+          clearTimeout(t)
+          this.pushEvent('toast', { message: 'got cert request result' })
           resolve(response)
         })
 
-        client.requestPair(csrText)
+        client.requestPair(csrPem)
       })
 
       if (certResult.Header.StatusCode !== '200 OK') {
-        throw new Error(`bad CSR response: ${JSON.stringify(certResult)}`)
+        // Status only: the body can hold certificates, and this message reaches the UI and the log.
+        throw new Error(`bad CSR response: ${certResult.Header.StatusCode}`)
       }
     } catch (e: any) {
       // console.log('CSR failed', e)
@@ -146,7 +126,7 @@ class PluginUiServer extends HomebridgePluginUiServer {
         bridgeid,
         ca: certResult.Body.SigningResult.RootCertificate,
         cert: certResult.Body.SigningResult.Certificate,
-        key: forge.pki.privateKeyToPem(keys.privateKey),
+        key: keyPem,
       },
     })
   }
