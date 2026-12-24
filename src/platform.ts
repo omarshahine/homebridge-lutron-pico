@@ -97,6 +97,7 @@ export class LutronPicoPlatform
   private rescanRequested: Set<string> = new Set()
   // A full refresh can discover newly paired Picos outside the retry list.
   private fullScanRequested = new Set<string>()
+  private disconnectedBridges = new Set<string>()
 
   constructor(public readonly log: Logging, public readonly config: PlatformConfig, public readonly api: API) {
     super()
@@ -175,12 +176,12 @@ export class LutronPicoPlatform
       this.log.info('Bridge', bridgeInfo.bridgeid, 'exit reconfiguration')
 
       // Wired Picos re-subscribe through their existing disconnect handlers.
-      // Bring forward pending setup without restarting an exhausted partial retry chain.
-      const retry = this.wireRetryTimers.get(bridgeID)
-      if (!this.wiredBridges.has(bridgeID)
-        && (retry || this.wiringInFlight.has(bridgeID) || !this.pendingDevices.has(bridgeID))) {
+      // Routine mDNS reconfiguration must leave partial setup on its timed backoff.
+      if (this.pendingDevices.has(bridgeID)) {
+        this.resumeExhaustedSetup(bridge)
+      } else if (!this.wiredBridges.has(bridgeID)) {
         this.log.info('Bridge', bridgeInfo.bridgeid, 'has incomplete Pico setup; retrying device setup')
-        this.processAllDevices(bridge, retry?.nextIndex, true)
+        this.processAllDevices(bridge, undefined, true)
       }
     } else {
       const bridge = new SmartBridge(bridgeID, client)
@@ -194,7 +195,13 @@ export class LutronPicoPlatform
       // Re-subscribe on every reconnect because the LEAP client clears its
       // subscription state when the socket closes.
       this.subscribeToDeviceHeard(bridge)
-      bridge.on('disconnected', () => this.subscribeToDeviceHeard(bridge))
+      bridge.on('disconnected', () => {
+        // lutron-leap also emits this event while swapping clients on mDNS rediscovery.
+        if (!bridge.bridgeReconfigInProgress) {
+          this.disconnectedBridges.add(bridgeID)
+        }
+        this.subscribeToDeviceHeard(bridge)
+      })
       this.processAllDevices(bridge)
     }
   }
@@ -258,7 +265,8 @@ export class LutronPicoPlatform
       }
 
       const complete = this.wiredBridges.has(bridgeID)
-      if (!complete && rescan && attempt < DEVICE_WIRE_RETRY_DELAYS_SECONDS.length) {
+      const retryNow = fullRescan || (rescan && !this.pendingDevices.has(bridgeID))
+      if (!complete && retryNow && attempt < DEVICE_WIRE_RETRY_DELAYS_SECONDS.length) {
         this.processAllDevices(bridge, attempt + 1, true)
       } else if (fullRescan) {
         this.processAllDevices(bridge, 0, true)
@@ -298,12 +306,27 @@ export class LutronPicoPlatform
     }
   }
 
+  private resumeExhaustedSetup(bridge: SmartBridge): void {
+    const { bridgeID } = bridge
+    if (this.disconnectedBridges.delete(bridgeID)
+      && this.pendingDevices.has(bridgeID)
+      && !this.wireRetryTimers.has(bridgeID)
+      && !this.wiringInFlight.has(bridgeID)) {
+      this.log.info('Bridge', bridgeID, 'reconnected after a disconnect; retrying incomplete Pico setup')
+      this.processAllDevices(bridge, 0, true)
+    }
+  }
+
   private subscribeToDeviceHeard(bridge: SmartBridge): void {
-    bridge.client.subscribe(
+    const client = bridge.client
+    client.subscribe(
       '/device/status/deviceheard',
       (response: Response) => this.handleDeviceHeard(bridge, response),
     ).then(() => {
       this.log.debug(`Subscribed to /device/status/deviceheard on bridge ${bridge.bridgeID}`)
+      if (client === bridge.client) {
+        this.resumeExhaustedSetup(bridge)
+      }
     }).catch((e) => {
       this.log.warn(
         `Failed to subscribe to /device/status/deviceheard on bridge ${bridge.bridgeID}; `

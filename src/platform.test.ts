@@ -24,8 +24,13 @@ class FakeSmartBridge extends EventEmitter {
   subscribeToButton = subscribeToButton
 
   async reconfigureBridge() {
-    await reconfigureBridge()
-    this.emit('disconnected')
+    this.bridgeReconfigInProgress = true
+    try {
+      await reconfigureBridge()
+      this.emit('disconnected')
+    } finally {
+      this.bridgeReconfigInProgress = false
+    }
   }
 }
 
@@ -368,10 +373,11 @@ describe('partial Pico setup', () => {
     expect(subscribeToButton).toHaveBeenCalledTimes(2)
   })
 
-  it('brings forward the pending retry on reconnect and re-subscribes working Picos once', async () => {
+  it('keeps the pending retry on schedule and re-subscribes working Picos once on reconfiguration', async () => {
     const { platform } = await startMixedSetup(2)
     await platform.handleBridgeDiscovery(bridgeInfo)
-    await vi.advanceTimersByTimeAsync(0)
+    expect(getDeviceInfo).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(10_000)
     expect(getDeviceInfo).toHaveBeenCalledTimes(2)
     expect(getButtonGroupsFromDevice.mock.calls.map(([device]) => device)).toEqual([healthy, cached, added, cached, added])
     expect(subscribeToButton.mock.calls.map(([button]) => button.href)).toEqual([
@@ -384,6 +390,43 @@ describe('partial Pico setup', () => {
     await vi.advanceTimersByTimeAsync(10_000)
     expect(getDeviceInfo).toHaveBeenCalledTimes(2)
   })
+  it('preserves the timed retry budget when rediscovery happens every 15 seconds', async () => {
+    const { platform } = await startMixedSetup(Infinity)
+    for (let elapsed = 15; elapsed <= 180; elapsed += 15) {
+      await vi.advanceTimersByTimeAsync(15_000)
+      await platform.handleBridgeDiscovery(bridgeInfo)
+    }
+    expect(getDeviceInfo).toHaveBeenCalledTimes(4)
+    expect(platform.wiredBridges.has(BRIDGE_ID)).toBe(false)
+
+    getButtonGroupsFromDevice.mockImplementation(async device => buttonGroup(device))
+    for (let elapsed = 195; elapsed <= 240; elapsed += 15) {
+      await vi.advanceTimersByTimeAsync(15_000)
+      await platform.handleBridgeDiscovery(bridgeInfo)
+    }
+    expect(getDeviceInfo).toHaveBeenCalledTimes(5)
+    expect(platform.wiredBridges.has(BRIDGE_ID)).toBe(true)
+    expect(platform.accessories.has(added.SerialNumber)).toBe(true)
+  })
+
+  it('starts a fresh retry cycle after a transport disconnect and subsequent reconnect', async () => {
+    const { platform } = await startMixedSetup(Infinity)
+    await vi.advanceTimersByTimeAsync(900_000)
+    expect(getDeviceInfo).toHaveBeenCalledTimes(7)
+
+    subscribe.mockRejectedValueOnce(new Error('bridge unavailable'))
+    platform.bridgeMgr.get(BRIDGE_ID).emit('disconnected')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(getDeviceInfo).toHaveBeenCalledTimes(7)
+
+    getButtonGroupsFromDevice.mockImplementation(async device => buttonGroup(device))
+    await platform.handleBridgeDiscovery(bridgeInfo)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(getDeviceInfo).toHaveBeenCalledTimes(8)
+    expect(platform.wiredBridges.has(BRIDGE_ID)).toBe(true)
+    expect(platform.accessories.has(added.SerialNumber)).toBe(true)
+  })
+
   it.each([true, false])('runs a queued full refresh after a partial retry (retry succeeds: %s)', async (succeeds) => {
     const { platform } = await startMixedSetup(2)
     const paired = pico('4')
@@ -452,7 +495,7 @@ describe('partial Pico setup', () => {
     await platform.handleBridgeDiscovery(bridgeInfo)
     await vi.advanceTimersByTimeAsync(0)
     await platform.handleBridgeDiscovery(bridgeInfo)
-    await vi.advanceTimersByTimeAsync(30_000)
+    await vi.advanceTimersByTimeAsync(30_000 + 10_000)
     expect(platform.wiredBridges.has(BRIDGE_ID)).toBe(true)
     expect(getDeviceInfo).toHaveBeenCalledTimes(2)
     expect(platform.api.registerPlatformAccessories).toHaveBeenCalledTimes(2)
