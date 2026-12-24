@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pico setup retries failed accessories after a partial startup while working
+  remotes stay active. Individual device reads time out after 30 seconds so
+  a stalled request can be retried.
+
 - Pairing now reports the real error if key generation fails. Before, the error
   was dropped and pairing failed later with an unrelated message.
 - The pairing result message no longer includes credential data.

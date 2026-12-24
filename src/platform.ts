@@ -95,6 +95,8 @@ export class LutronPicoPlatform
   // those requests lost the reconfiguration-triggered rescan after a power cut,
   // so the Picos never wired; instead, re-run once the current scan settles.
   private rescanRequested: Set<string> = new Set()
+  // A full refresh can discover newly paired Picos outside the retry list.
+  private fullScanRequested = new Set<string>()
 
   constructor(public readonly log: Logging, public readonly config: PlatformConfig, public readonly api: API) {
     super()
@@ -199,6 +201,9 @@ export class LutronPicoPlatform
 
   private processAllDevices(bridge: SmartBridge, retryIndex?: number, failedOnly = false) {
     const { bridgeID } = bridge
+    if (!failedOnly) {
+      this.fullScanRequested.add(bridgeID)
+    }
     if (this.wiringInFlight.has(bridgeID)) {
       this.log.debug(`Device setup already running for bridge ${bridgeID}; will rescan when it finishes.`)
       this.rescanRequested.add(bridgeID)
@@ -208,6 +213,8 @@ export class LutronPicoPlatform
     const attempt = retryIndex ?? this.wireRetryTimers.get(bridgeID)?.nextIndex ?? 0
     this.cancelDeviceWireRetry(bridgeID)
     this.wiringInFlight.add(bridgeID)
+    const fullScan = this.fullScanRequested.delete(bridgeID)
+    let inventoryFetched = false
 
     withTimeout(bridge.getDeviceInfo(), DEVICE_FETCH_TIMEOUT_MS, 'device inventory fetch').then(async (devices: DeviceDefinition[]) => {
       // lutron-leap resolves a failed /device read as an empty list. A live
@@ -215,8 +222,9 @@ export class LutronPicoPlatform
       if (devices.length === 0) {
         throw new Error('bridge returned an empty device inventory (still booting?)')
       }
+      inventoryFetched = true
       const pending = this.pendingDevices.get(bridgeID)
-      const candidates = failedOnly && pending
+      const candidates = !fullScan && pending
         ? devices.filter(device => pending.has(device.SerialNumber))
         : devices
       const results = await Promise.allSettled(candidates.map(device => this.processDevice(bridge, device)))
@@ -244,12 +252,17 @@ export class LutronPicoPlatform
     }).finally(() => {
       this.wiringInFlight.delete(bridgeID)
       const rescan = this.rescanRequested.delete(bridgeID)
-      if (this.wiredBridges.has(bridgeID)) {
-        return
+      const fullRescan = rescan && this.fullScanRequested.has(bridgeID)
+      if (fullScan && !inventoryFetched) {
+        this.fullScanRequested.add(bridgeID)
       }
-      if (rescan && attempt < DEVICE_WIRE_RETRY_DELAYS_SECONDS.length) {
+
+      const complete = this.wiredBridges.has(bridgeID)
+      if (!complete && rescan && attempt < DEVICE_WIRE_RETRY_DELAYS_SECONDS.length) {
         this.processAllDevices(bridge, attempt + 1, true)
-      } else {
+      } else if (fullRescan) {
+        this.processAllDevices(bridge, 0, true)
+      } else if (!complete) {
         this.scheduleDeviceWireRetry(bridge, attempt)
       }
     })
@@ -261,7 +274,7 @@ export class LutronPicoPlatform
     if (retryIndex >= DEVICE_WIRE_RETRY_DELAYS_SECONDS.length) {
       this.log.error(
         `${status} on bridge ${bridge.bridgeID} after ${DEVICE_WIRE_RETRY_DELAYS_SECONDS.length + 1} attempts. `
-        + 'Check that the bridge is powered and reachable.',
+        + 'Check that the bridge is powered and reachable, then restart Homebridge.',
       )
       return
     }

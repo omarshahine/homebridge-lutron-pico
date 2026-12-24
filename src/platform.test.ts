@@ -384,6 +384,40 @@ describe('partial Pico setup', () => {
     await vi.advanceTimersByTimeAsync(10_000)
     expect(getDeviceInfo).toHaveBeenCalledTimes(2)
   })
+  it.each([true, false])('runs a queued full refresh after a partial retry (retry succeeds: %s)', async (succeeds) => {
+    const { platform } = await startMixedSetup(2)
+    const paired = pico('4')
+    let finishRead: () => void = () => {}
+    getButtonGroupsFromDevice.mockImplementationOnce(device => new Promise((resolve, reject) => {
+      finishRead = () => succeeds ? resolve(buttonGroup(device)) : reject(new Error('temporary read failure'))
+    }))
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    getDeviceInfo.mockResolvedValue([...mixedInventory, paired])
+    platform.processAllDevices(platform.bridgeMgr.get(BRIDGE_ID))
+    finishRead()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(getDeviceInfo).toHaveBeenCalledTimes(3)
+    expect(platform.accessories.has(paired.SerialNumber)).toBe(true)
+    expect(platform.wiredBridges.has(BRIDGE_ID)).toBe(true)
+  })
+
+  it('retries a failed full refresh with full inventory scope', async () => {
+    const { platform } = await startMixedSetup(2)
+    const paired = pico('4')
+    getDeviceInfo
+      .mockRejectedValueOnce(new Error('temporary inventory failure'))
+      .mockResolvedValue([...mixedInventory, paired])
+
+    platform.processAllDevices(platform.bridgeMgr.get(BRIDGE_ID))
+    await vi.advanceTimersByTimeAsync(30_000)
+
+    expect(getDeviceInfo).toHaveBeenCalledTimes(3)
+    expect(platform.accessories.has(paired.SerialNumber)).toBe(true)
+    expect(platform.wiredBridges.has(BRIDGE_ID)).toBe(true)
+  })
+
   it('does not leave subscriptions behind when accessory registration fails', async () => {
     getDeviceInfo.mockResolvedValue([...INVENTORY, healthy])
     getButtonGroupsFromDevice.mockImplementation(async () => buttonGroup(healthy))
