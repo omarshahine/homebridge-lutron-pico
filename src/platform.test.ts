@@ -1,12 +1,15 @@
 import type { API, Logging, PlatformConfig } from 'homebridge'
 
 import { EventEmitter } from 'node:events'
+import process from 'node:process'
 
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const getDeviceInfo = vi.fn()
 const reconfigureBridge = vi.fn().mockResolvedValue(undefined)
 const subscribe = vi.fn().mockResolvedValue(undefined)
+const getButtonGroupsFromDevice = vi.fn()
+const subscribeToButton = vi.fn()
 
 class FakeSmartBridge extends EventEmitter {
   public bridgeReconfigInProgress = false
@@ -16,13 +19,21 @@ class FakeSmartBridge extends EventEmitter {
   }
 
   getDeviceInfo = getDeviceInfo
-  reconfigureBridge = reconfigureBridge
+  getButtonGroupsFromDevice = getButtonGroupsFromDevice
+  getButtonsFromGroup = async (group: { href: string }) => [{ href: `${group.href}/button/1`, ButtonNumber: 0, Name: 'On' }]
+  subscribeToButton = subscribeToButton
+
+  async reconfigureBridge() {
+    await reconfigureBridge()
+    this.emit('disconnected')
+  }
 }
 
 vi.mock('lutron-leap', () => ({
   BridgeFinder: class extends EventEmitter {
     beginSearching = vi.fn()
   },
+  ExceptionDetail: class {},
   LEAP_PORT: 8081,
   LeapClient: class {},
   SmartBridge: FakeSmartBridge,
@@ -30,7 +41,23 @@ vi.mock('lutron-leap', () => ({
 
 const { LutronPicoPlatform } = await import('./platform.js')
 
-const BRIDGE_ID = '04783583'
+const BRIDGE_ID = 'test-bridge'
+
+class FakeAccessory {
+  context = {}
+  private service = {
+    setCharacteristic: () => this.service,
+    addLinkedService: vi.fn(),
+    getCharacteristic: () => ({ setProps: vi.fn(), updateValue: this.updateValue }),
+  }
+
+  updateValue = vi.fn()
+  getService = () => this.service
+  addService = () => this.service
+  getServiceById = () => this.service
+
+  constructor(public displayName: string, public UUID: string) {}
+}
 
 function makePlatform() {
   const log = {
@@ -46,17 +73,27 @@ function makePlatform() {
   } as unknown as PlatformConfig
 
   const api = {
-    hap: { uuid: { generate: (s: string) => s } },
+    hap: {
+      uuid: { generate: (s: string) => s },
+      Service: {},
+      Characteristic: {
+        ServiceLabelNamespace: { ARABIC_NUMERALS: 1 },
+        ProgrammableSwitchEvent: { SINGLE_PRESS: 0 },
+      },
+    },
     on: vi.fn(),
-    platformAccessory: class {},
+    platformAccessory: FakeAccessory,
     registerPlatformAccessories: vi.fn(),
     unregisterPlatformAccessories: vi.fn(),
   } as unknown as API
 
-  return new LutronPicoPlatform(log, config, api) as any
+  const platform = new LutronPicoPlatform(log, config, api) as any
+  const handler = process.listeners('warning').at(-1)!
+  process.removeListener('warning', handler)
+  return platform
 }
 
-const bridgeInfo = { bridgeid: BRIDGE_ID, ipAddr: '192.168.1.175' } as any
+const bridgeInfo = { bridgeid: BRIDGE_ID, ipAddr: '192.0.2.10' } as any
 
 // A healthy bridge always lists at least itself, so a real inventory is never empty.
 const INVENTORY = [{ DeviceType: 'SmartBridge', FullyQualifiedName: ['Smart Bridge'] }]
@@ -74,7 +111,7 @@ describe('bridge rediscovery', () => {
   // so every Pico stayed dead until Homebridge was restarted by hand.
   it('re-runs device setup when the first inventory fetch failed', async () => {
     getDeviceInfo
-      .mockRejectedValueOnce(new Error('connect ECONNREFUSED 192.168.1.175:8081'))
+      .mockRejectedValueOnce(new Error('connect ECONNREFUSED 192.0.2.10:8081'))
       .mockResolvedValue(INVENTORY)
 
     const platform = makePlatform()
@@ -91,7 +128,7 @@ describe('bridge rediscovery', () => {
     vi.useFakeTimers()
     try {
       getDeviceInfo
-        .mockRejectedValueOnce(new Error('connect ECONNREFUSED 192.168.1.175:8081'))
+        .mockRejectedValueOnce(new Error('connect ECONNREFUSED 192.0.2.10:8081'))
         .mockResolvedValue(INVENTORY)
 
       const platform = makePlatform()
@@ -249,5 +286,146 @@ describe('bridge rediscovery', () => {
     await platform.handleBridgeDiscovery(bridgeInfo)
     await vi.waitFor(() => expect(reconfigureBridge).toHaveBeenCalledTimes(1))
     expect(getDeviceInfo).toHaveBeenCalledTimes(1)
+  })
+})
+
+
+const pico = (serial: string) => ({
+  SerialNumber: serial,
+  FullyQualifiedName: [`Test Pico ${serial}`],
+  DeviceType: 'Pico2Button',
+})
+
+const healthy = pico('1')
+const cached = pico('2')
+const added = pico('3')
+const mixedInventory = [...INVENTORY, healthy, cached, added]
+
+function buttonGroup(device: { SerialNumber: string }) {
+  return [{ href: `/buttongroup/${device.SerialNumber}` }]
+}
+
+async function startMixedSetup(failures: number) {
+  getDeviceInfo.mockResolvedValue(mixedInventory)
+  getButtonGroupsFromDevice.mockImplementation(async (device) => {
+    if (device !== healthy && failures-- > 0) {
+      throw new Error('temporary device read failure')
+    }
+    return buttonGroup(device)
+  })
+  const platform = makePlatform()
+  const cachedAccessory = new FakeAccessory('Cached Pico', cached.SerialNumber)
+  platform.configureAccessory(cachedAccessory)
+  await platform.handleBridgeDiscovery(bridgeInfo)
+  await vi.advanceTimersByTimeAsync(0)
+  return { platform, cachedAccessory }
+}
+
+describe('partial Pico setup', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.useFakeTimers()
+  })
+  afterEach(() => vi.useRealTimers())
+
+  it('retries failed cached and new Picos without touching the working Pico', async () => {
+    const { platform, cachedAccessory } = await startMixedSetup(2)
+    expect(platform.wiredBridges.has(BRIDGE_ID)).toBe(false)
+    expect(platform.accessories.get(cached.SerialNumber)).toBe(cachedAccessory)
+    expect(platform.accessories.has(added.SerialNumber)).toBe(false)
+    expect(platform.api.registerPlatformAccessories).toHaveBeenCalledTimes(1)
+    expect(platform.api.unregisterPlatformAccessories).not.toHaveBeenCalled()
+
+    const workingAccessory = platform.accessories.get(healthy.SerialNumber)
+    const [button, onEvent] = subscribeToButton.mock.calls[0]
+    onEvent({ Body: { ButtonStatus: { Button: button, ButtonEvent: { EventType: 'Press' } } } })
+    expect(workingAccessory.updateValue).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(platform.wiredBridges.has(BRIDGE_ID)).toBe(true)
+    expect(getButtonGroupsFromDevice.mock.calls.map(([device]) => device)).toEqual([healthy, cached, added, cached, added])
+    expect(platform.accessories.get(cached.SerialNumber)).toBe(cachedAccessory)
+    expect(platform.api.registerPlatformAccessories).toHaveBeenCalledTimes(2)
+    expect(subscribeToButton).toHaveBeenCalledTimes(3)
+    expect(platform.listenerCount('unsolicited')).toBe(3)
+
+    await vi.advanceTimersByTimeAsync(900_000)
+    expect(getDeviceInfo).toHaveBeenCalledTimes(2)
+  })
+
+  it('stops retrying after seven attempts and keeps the working Pico subscribed', async () => {
+    const { platform } = await startMixedSetup(Infinity)
+    await vi.advanceTimersByTimeAsync(900_000)
+    expect(getDeviceInfo).toHaveBeenCalledTimes(7)
+    expect(getButtonGroupsFromDevice).toHaveBeenCalledTimes(15)
+    expect(subscribeToButton).toHaveBeenCalledTimes(1)
+    expect(platform.listenerCount('unsolicited')).toBe(1)
+    expect(platform.log.error).toHaveBeenCalledWith(expect.stringContaining('2 Pico(s) still need setup on bridge test-bridge after 7 attempts'))
+
+    await platform.handleBridgeDiscovery(bridgeInfo)
+    await vi.advanceTimersByTimeAsync(900_000)
+    expect(getDeviceInfo).toHaveBeenCalledTimes(7)
+    expect(subscribeToButton).toHaveBeenCalledTimes(2)
+  })
+
+  it('brings forward the pending retry on reconnect and re-subscribes working Picos once', async () => {
+    const { platform } = await startMixedSetup(2)
+    await platform.handleBridgeDiscovery(bridgeInfo)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(getDeviceInfo).toHaveBeenCalledTimes(2)
+    expect(getButtonGroupsFromDevice.mock.calls.map(([device]) => device)).toEqual([healthy, cached, added, cached, added])
+    expect(subscribeToButton.mock.calls.map(([button]) => button.href)).toEqual([
+      '/buttongroup/1/button/1',
+      '/buttongroup/1/button/1',
+      '/buttongroup/2/button/1',
+      '/buttongroup/3/button/1',
+    ])
+    expect(platform.bridgeMgr.get(BRIDGE_ID).listenerCount('disconnected')).toBe(4)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(getDeviceInfo).toHaveBeenCalledTimes(2)
+  })
+  it('does not leave subscriptions behind when accessory registration fails', async () => {
+    getDeviceInfo.mockResolvedValue([...INVENTORY, healthy])
+    getButtonGroupsFromDevice.mockImplementation(async () => buttonGroup(healthy))
+    const platform = makePlatform()
+    platform.api.registerPlatformAccessories.mockImplementationOnce(() => {
+      throw new Error('temporary registration failure')
+    })
+
+    await platform.handleBridgeDiscovery(bridgeInfo)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(platform.accessories.has(healthy.SerialNumber)).toBe(false)
+    expect(subscribeToButton).not.toHaveBeenCalled()
+    expect(platform.listenerCount('unsolicited')).toBe(0)
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(platform.accessories.has(healthy.SerialNumber)).toBe(true)
+    expect(subscribeToButton).toHaveBeenCalledTimes(1)
+    expect(platform.listenerCount('unsolicited')).toBe(1)
+  })
+
+  it('recovers after a reconnect drains an in-flight device read', async () => {
+    getDeviceInfo.mockResolvedValue([...INVENTORY, healthy, cached])
+    let finishRead: (groups: unknown[]) => void = () => {}
+    getButtonGroupsFromDevice
+      .mockImplementationOnce(async () => buttonGroup(healthy))
+      .mockReturnValueOnce(new Promise((resolve) => {
+        finishRead = resolve
+      }))
+      .mockImplementation(async () => buttonGroup(cached))
+    const platform = makePlatform()
+
+    await platform.handleBridgeDiscovery(bridgeInfo)
+    await vi.advanceTimersByTimeAsync(0)
+    await platform.handleBridgeDiscovery(bridgeInfo)
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(platform.wiredBridges.has(BRIDGE_ID)).toBe(true)
+    expect(getDeviceInfo).toHaveBeenCalledTimes(2)
+    expect(platform.api.registerPlatformAccessories).toHaveBeenCalledTimes(2)
+
+    finishRead(buttonGroup(cached))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(platform.api.registerPlatformAccessories).toHaveBeenCalledTimes(2)
+    expect(subscribeToButton).toHaveBeenCalledTimes(3)
   })
 })
