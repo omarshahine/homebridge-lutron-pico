@@ -6,7 +6,7 @@ import type { DeviceWireResult, LutronPicoPlatform } from './platform.js'
 import { ExceptionDetail } from 'lutron-leap'
 
 import { picoAssociation, type PicoButtonPreset } from './picoFilter.js'
-import { DeviceWireResultType } from './platform.js'
+import { DeviceWireResultType, withTimeout } from './platform.js'
 
 // DeviceType -> ButtonNumber -> human-readable label and stable order in
 // Apple's Home app. Index orders the buttons top-to-bottom on the physical
@@ -58,6 +58,9 @@ const BUTTON_MAP = new Map<string, Map<number, { label: string, index: number }>
   ])],
 ])
 
+// Reconfiguration can drain an in-flight LEAP read without settling it.
+const DEVICE_READ_TIMEOUT_MS = 30_000
+
 const HANDLER_KEY_DISCONNECT = '__lpDisconnectHandler'
 const HANDLER_KEY_UNSOLICITED = '__lpUnsolicitedHandler'
 
@@ -81,7 +84,9 @@ export class PicoRemote {
 
     let rawBgs: Array<ButtonGroupDefinition | ExceptionDetail>
     try {
-      rawBgs = await this.bridge.getButtonGroupsFromDevice(this.accessory.context.device)
+      rawBgs = await withTimeout(
+        this.bridge.getButtonGroupsFromDevice(this.accessory.context.device), DEVICE_READ_TIMEOUT_MS, 'button group read',
+      )
     } catch (e) {
       return { kind: DeviceWireResultType.Error, reason: `Failed to get button groups for ${fullName}: ${e}` }
     }
@@ -96,7 +101,7 @@ export class PicoRemote {
     let buttons: ButtonDefinition[] = []
     for (const bg of bgs) {
       try {
-        buttons = buttons.concat(await this.bridge.getButtonsFromGroup(bg))
+        buttons = buttons.concat(await withTimeout(this.bridge.getButtonsFromGroup(bg), DEVICE_READ_TIMEOUT_MS, 'button read'))
       } catch (e) {
         return { kind: DeviceWireResultType.Error, reason: `Failed to get buttons from group ${bg.href}: ${e}` }
       }
@@ -121,7 +126,7 @@ export class PicoRemote {
       }
       let pm: { Preset?: { href?: string } } | undefined
       try {
-        const resp = await this.bridge.getHref({ href: pmHref } as any) as any
+        const resp = await withTimeout(this.bridge.getHref({ href: pmHref }), DEVICE_READ_TIMEOUT_MS, 'programming model read') as any
         pm = resp?.ProgrammingModel ?? resp
       } catch (e) {
         return { kind: DeviceWireResultType.Error, reason: `Failed to read programming model ${pmHref}: ${e}` }
@@ -132,7 +137,7 @@ export class PicoRemote {
         continue
       }
       try {
-        const resp = await this.bridge.getHref({ href: presetHref } as any) as any
+        const resp = await withTimeout(this.bridge.getHref({ href: presetHref }), DEVICE_READ_TIMEOUT_MS, 'preset read') as any
         const preset = resp?.Preset ?? resp
         buttonPresets.push({ buttonHref: b.href, presetHref, preset })
       } catch (e) {
@@ -170,6 +175,7 @@ export class PicoRemote {
       this.platform.api.hap.Characteristic.ServiceLabelNamespace.ARABIC_NUMERALS,
     )
 
+    const supportedButtons: ButtonDefinition[] = []
     for (const button of buttons) {
       const alias = dentry.get(button.ButtonNumber)
       if (alias === undefined) {
@@ -199,11 +205,19 @@ export class PicoRemote {
 
       this.services.set(button.href, service)
 
-      this.platform.log.debug(`Subscribing ${fullName} -> ${alias.label} (${button.href})`)
+      supportedButtons.push(button)
+    }
+
+    return { kind: DeviceWireResultType.Success, activate: () => this.activate(fullName, supportedButtons) }
+  }
+
+  private activate(fullName: string, buttons: ButtonDefinition[]): void {
+    for (const button of buttons) {
+      this.platform.log.debug(`Subscribing ${fullName} to ${button.href}`)
       try {
         this.bridge.subscribeToButton(button, this.handleEvent.bind(this))
       } catch (e) {
-        this.platform.log.error(`Failed to subscribe ${fullName} ${alias.label} (${button.href}): ${e}. Button presses on this Pico will not reach HomeKit.`)
+        this.platform.log.error(`Failed to subscribe ${fullName} (${button.href}): ${e}. Button presses on this Pico will not reach HomeKit.`)
       }
     }
 
@@ -236,8 +250,6 @@ export class PicoRemote {
     const onUnsolicited = this.handleUnsolicited.bind(this)
     this.platform.on('unsolicited', onUnsolicited)
     accAny[HANDLER_KEY_UNSOLICITED] = onUnsolicited
-
-    return { kind: DeviceWireResultType.Success, name: fullName }
   }
 
   private handleEvent(response: Response): void {

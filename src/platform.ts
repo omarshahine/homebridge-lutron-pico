@@ -40,7 +40,7 @@ export enum DeviceWireResultType {
 }
 
 export type DeviceWireResult =
-  | { kind: DeviceWireResultType.Success, name: string }
+  | { kind: DeviceWireResultType.Success, activate: () => void }
   | { kind: DeviceWireResultType.Skipped, reason: string }
   | { kind: DeviceWireResultType.Error, reason: string }
 
@@ -52,12 +52,7 @@ export type DeviceWireResult =
 // cover fast and slow pairers without forcing a Homebridge restart.
 const NEW_DEVICE_REFRESH_DELAYS_SECONDS = [30, 90, 240]
 
-// Delays in seconds before re-attempting the initial /device inventory fetch
-// after it fails. A bridge that is still booting refuses LEAP connections, and
-// Homebridge routinely wins that race after a power cut. Rediscovery alone does
-// not recover: mDNS re-announcements take the reconfiguration path, which
-// re-points the socket but never wires accessories. With no retry the Picos
-// stay dead until someone restarts Homebridge by hand.
+// Backoff for failed inventory reads and incomplete Pico setup.
 const DEVICE_WIRE_RETRY_DELAYS_SECONDS = [10, 30, 60, 120, 300, 300]
 
 // Upper bound on one /device inventory fetch. A request issued while the bridge
@@ -85,10 +80,11 @@ export class LutronPicoPlatform
   private finder: BridgeFinder | null = null
   private secrets: Map<string, BridgeAuthEntry>
   private bridgeMgr: Map<string, SmartBridge> = new Map()
-  // Bridges whose /device inventory has been fetched and wired at least once.
+  // Bridges whose latest successful inventory scan completed all Pico setup.
   private wiredBridges: Set<string> = new Set()
-  // Pending wire retries, keyed by bridge, so a second chain is never started.
-  private wireRetryTimers: Map<string, ReturnType<typeof setTimeout>> = new Map()
+  // Serial numbers requiring another setup attempt, scoped to their bridge.
+  private pendingDevices = new Map<string, Set<string>>()
+  private wireRetryTimers = new Map<string, { timer: ReturnType<typeof setTimeout>, nextIndex: number }>()
   // Bridges with a device scan in flight. processDevice awaits PicoRemote
   // initialization between checking the accessory cache and registering, so two
   // overlapping scans would each see a new Pico as unregistered and register it
@@ -99,6 +95,9 @@ export class LutronPicoPlatform
   // those requests lost the reconfiguration-triggered rescan after a power cut,
   // so the Picos never wired; instead, re-run once the current scan settles.
   private rescanRequested: Set<string> = new Set()
+  // A full refresh can discover newly paired Picos outside the retry list.
+  private fullScanRequested = new Set<string>()
+  private disconnectedBridges = new Set<string>()
 
   constructor(public readonly log: Logging, public readonly config: PlatformConfig, public readonly api: API) {
     super()
@@ -176,17 +175,13 @@ export class LutronPicoPlatform
       await bridge.reconfigureBridge(client)
       this.log.info('Bridge', bridgeInfo.bridgeid, 'exit reconfiguration')
 
-      // Reconfiguration re-points the socket but leaves accessories alone,
-      // which is right when they were wired successfully: each PicoRemote
-      // re-subscribes its buttons off the bridge's 'disconnected' event. If the
-      // inventory fetch never succeeded there are no PicoRemotes to do that, so
-      // a healthy-looking bridge would sit here with every Pico unsubscribed.
-      // A completed reconfiguration is live proof the bridge is reachable, so
-      // supersede any backoff timer rather than waiting it out.
-      if (!this.wiredBridges.has(bridgeID)) {
-        this.cancelDeviceWireRetry(bridgeID)
-        this.log.info('Bridge', bridgeInfo.bridgeid, 'has no wired Picos; retrying device setup')
-        this.processAllDevices(bridge)
+      // Wired Picos re-subscribe through their existing disconnect handlers.
+      // Routine mDNS reconfiguration must leave partial setup on its timed backoff.
+      if (this.pendingDevices.has(bridgeID)) {
+        this.resumeExhaustedSetup(bridge)
+      } else if (!this.wiredBridges.has(bridgeID)) {
+        this.log.info('Bridge', bridgeInfo.bridgeid, 'has incomplete Pico setup; retrying device setup')
+        this.processAllDevices(bridge, undefined, true)
       }
     } else {
       const bridge = new SmartBridge(bridgeID, client)
@@ -200,101 +195,138 @@ export class LutronPicoPlatform
       // Re-subscribe on every reconnect because the LEAP client clears its
       // subscription state when the socket closes.
       this.subscribeToDeviceHeard(bridge)
-      bridge.on('disconnected', () => this.subscribeToDeviceHeard(bridge))
+      bridge.on('disconnected', () => {
+        // lutron-leap also emits this event while swapping clients on mDNS rediscovery.
+        if (!bridge.bridgeReconfigInProgress) {
+          this.disconnectedBridges.add(bridgeID)
+        }
+        this.subscribeToDeviceHeard(bridge)
+      })
       this.processAllDevices(bridge)
     }
   }
 
-  private processAllDevices(bridge: SmartBridge, retryIndex = 0) {
-    if (this.wiringInFlight.has(bridge.bridgeID)) {
-      this.log.debug(`Device setup already running for bridge ${bridge.bridgeID}; will rescan when it finishes.`)
-      this.rescanRequested.add(bridge.bridgeID)
+  private processAllDevices(bridge: SmartBridge, retryIndex?: number, failedOnly = false) {
+    const { bridgeID } = bridge
+    if (!failedOnly) {
+      this.fullScanRequested.add(bridgeID)
+    }
+    if (this.wiringInFlight.has(bridgeID)) {
+      this.log.debug(`Device setup already running for bridge ${bridgeID}; will rescan when it finishes.`)
+      this.rescanRequested.add(bridgeID)
       return
     }
-    this.wiringInFlight.add(bridge.bridgeID)
+
+    const attempt = retryIndex ?? this.wireRetryTimers.get(bridgeID)?.nextIndex ?? 0
+    this.cancelDeviceWireRetry(bridgeID)
+    this.wiringInFlight.add(bridgeID)
+    const fullScan = this.fullScanRequested.delete(bridgeID)
+    let inventoryFetched = false
 
     withTimeout(bridge.getDeviceInfo(), DEVICE_FETCH_TIMEOUT_MS, 'device inventory fetch').then(async (devices: DeviceDefinition[]) => {
-      // lutron-leap swallows a failed /device read (e.g. ECONNREFUSED while the
-      // bridge boots) and resolves an empty list. A live bridge always lists at
-      // least itself, so treat empty as a failed fetch; marking it wired would
-      // stop every retry path and leave all Picos unsubscribed.
+      // lutron-leap resolves a failed /device read as an empty list. A live
+      // bridge always lists at least itself.
       if (devices.length === 0) {
         throw new Error('bridge returned an empty device inventory (still booting?)')
       }
-      const results = await Promise.allSettled(
-        devices.map(device => this.processDevice(bridge, device)),
-      )
-      for (const result of results) {
-        if (result.status === 'fulfilled') {
+      inventoryFetched = true
+      const pending = this.pendingDevices.get(bridgeID)
+      const candidates = !fullScan && pending
+        ? devices.filter(device => pending.has(device.SerialNumber))
+        : devices
+      const results = await Promise.allSettled(candidates.map(device => this.processDevice(bridge, device)))
+      const failed = new Set<string>()
+      for (const [index, result] of results.entries()) {
+        if (result.status === 'fulfilled' && result.value !== undefined) {
           this.log.info(`Device setup finished: ${result.value}`)
         } else {
-          this.log.error(`Failed to process device: ${result.reason}`)
+          failed.add(candidates[index].SerialNumber)
+          if (result.status === 'rejected') {
+            this.log.error(`Failed to process device: ${result.reason}`)
+          }
         }
       }
-      this.wiredBridges.add(bridge.bridgeID)
-      this.cancelDeviceWireRetry(bridge.bridgeID)
+
+      if (failed.size > 0) {
+        this.pendingDevices.set(bridgeID, failed)
+        this.wiredBridges.delete(bridgeID)
+      } else {
+        this.pendingDevices.delete(bridgeID)
+        this.wiredBridges.add(bridgeID)
+      }
     }).catch((error) => {
       this.log.warn('Failed to fetch device inventory; skipping this scan:', error)
-      this.scheduleDeviceWireRetry(bridge, retryIndex)
     }).finally(() => {
-      this.wiringInFlight.delete(bridge.bridgeID)
-      if (this.rescanRequested.delete(bridge.bridgeID) && !this.wiredBridges.has(bridge.bridgeID)) {
-        // This scan failed. The queued rescan takes the place of the retry it
-        // just scheduled and advances the backoff, so repeated hangs still
-        // reach the give-up message instead of looping at the same delay.
-        this.cancelDeviceWireRetry(bridge.bridgeID)
-        this.processAllDevices(bridge, retryIndex + 1)
+      this.wiringInFlight.delete(bridgeID)
+      const rescan = this.rescanRequested.delete(bridgeID)
+      const fullRescan = rescan && this.fullScanRequested.has(bridgeID)
+      if (fullScan && !inventoryFetched) {
+        this.fullScanRequested.add(bridgeID)
+      }
+
+      const complete = this.wiredBridges.has(bridgeID)
+      const retryNow = fullRescan || (rescan && !this.pendingDevices.has(bridgeID))
+      if (!complete && retryNow && attempt < DEVICE_WIRE_RETRY_DELAYS_SECONDS.length) {
+        this.processAllDevices(bridge, attempt + 1, true)
+      } else if (fullRescan) {
+        this.processAllDevices(bridge, 0, true)
+      } else if (!complete) {
+        this.scheduleDeviceWireRetry(bridge, attempt)
       }
     })
   }
 
   private scheduleDeviceWireRetry(bridge: SmartBridge, retryIndex: number): void {
-    // Only the never-wired case is an outage. Once a bridge has been wired its
-    // Picos keep working through reconnects, so a failed refresh (a deviceheard
-    // scan, say) can wait for the next natural trigger.
-    if (this.wiredBridges.has(bridge.bridgeID)) {
-      return
-    }
-
+    const pending = this.pendingDevices.get(bridge.bridgeID)
+    const status = pending ? `${pending.size} Pico(s) still need setup` : 'No Picos wired'
     if (retryIndex >= DEVICE_WIRE_RETRY_DELAYS_SECONDS.length) {
-      this.cancelDeviceWireRetry(bridge.bridgeID)
       this.log.error(
-        `Could not fetch the device inventory for bridge ${bridge.bridgeID} after `
-        + `${DEVICE_WIRE_RETRY_DELAYS_SECONDS.length + 1} attempts. No Pico on this bridge will `
-        + `reach HomeKit. Check that the bridge is powered and reachable, then restart Homebridge.`,
+        `${status} on bridge ${bridge.bridgeID} after ${DEVICE_WIRE_RETRY_DELAYS_SECONDS.length + 1} attempts. `
+        + 'Check that the bridge is powered and reachable, then restart Homebridge.',
       )
       return
     }
 
     const seconds = DEVICE_WIRE_RETRY_DELAYS_SECONDS[retryIndex]
-    // Never leave an earlier handle running: it would fire into a second chain.
-    this.cancelDeviceWireRetry(bridge.bridgeID)
     this.log.info(
-      `No Picos wired on bridge ${bridge.bridgeID}; retrying device setup in ${seconds}s `
+      `${status} on bridge ${bridge.bridgeID}; retrying device setup in ${seconds}s `
       + `(attempt ${retryIndex + 2} of ${DEVICE_WIRE_RETRY_DELAYS_SECONDS.length + 1}).`,
     )
-    const timer = setTimeout(() => {
-      this.wireRetryTimers.delete(bridge.bridgeID)
-      this.processAllDevices(bridge, retryIndex + 1)
-    }, seconds * 1000)
+    const nextIndex = retryIndex + 1
+    const timer = setTimeout(() => this.processAllDevices(bridge, nextIndex, true), seconds * 1000)
     timer.unref?.()
-    this.wireRetryTimers.set(bridge.bridgeID, timer)
+    this.wireRetryTimers.set(bridge.bridgeID, { timer, nextIndex })
   }
 
   private cancelDeviceWireRetry(bridgeID: string): void {
-    const timer = this.wireRetryTimers.get(bridgeID)
-    if (timer !== undefined) {
-      clearTimeout(timer)
+    const retry = this.wireRetryTimers.get(bridgeID)
+    if (retry) {
+      clearTimeout(retry.timer)
       this.wireRetryTimers.delete(bridgeID)
     }
   }
 
+  private resumeExhaustedSetup(bridge: SmartBridge): void {
+    const { bridgeID } = bridge
+    if (this.disconnectedBridges.delete(bridgeID)
+      && this.pendingDevices.has(bridgeID)
+      && !this.wireRetryTimers.has(bridgeID)
+      && !this.wiringInFlight.has(bridgeID)) {
+      this.log.info('Bridge', bridgeID, 'reconnected after a disconnect; retrying incomplete Pico setup')
+      this.processAllDevices(bridge, 0, true)
+    }
+  }
+
   private subscribeToDeviceHeard(bridge: SmartBridge): void {
-    bridge.client.subscribe(
+    const client = bridge.client
+    client.subscribe(
       '/device/status/deviceheard',
       (response: Response) => this.handleDeviceHeard(bridge, response),
     ).then(() => {
       this.log.debug(`Subscribed to /device/status/deviceheard on bridge ${bridge.bridgeID}`)
+      if (client === bridge.client) {
+        this.resumeExhaustedSetup(bridge)
+      }
     }).catch((e) => {
       this.log.warn(
         `Failed to subscribe to /device/status/deviceheard on bridge ${bridge.bridgeID}; `
@@ -316,7 +348,7 @@ export class LutronPicoPlatform
     }
   }
 
-  private async processDevice(bridge: SmartBridge, d: DeviceDefinition): Promise<string> {
+  private async processDevice(bridge: SmartBridge, d: DeviceDefinition): Promise<string | undefined> {
     const fullName = d.FullyQualifiedName.join(' ')
 
     if (!PICO_DEVICE_TYPES.has(d.DeviceType)) {
@@ -345,7 +377,7 @@ export class LutronPicoPlatform
       case DeviceWireResultType.Error: {
         if (isFromCache) {
           this.log.warn(`Could not refresh ${fullName}; leaving cached accessory: ${result.reason}`)
-          return `Leaving cached accessory: ${fullName}`
+          return undefined
         }
         throw new Error(`Failed to wire ${fullName}: ${result.reason}`)
       }
@@ -359,11 +391,11 @@ export class LutronPicoPlatform
       }
       case DeviceWireResultType.Success: {
         if (!isFromCache) {
-          this.accessories.set(accessory.UUID, accessory)
           this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory])
-          return `Adding new Pico: ${fullName}`
+          this.accessories.set(accessory.UUID, accessory)
         }
-        return `Restoring Pico from cache: ${fullName}`
+        result.activate()
+        return isFromCache ? `Restoring Pico from cache: ${fullName}` : `Adding new Pico: ${fullName}`
       }
     }
   }
@@ -376,7 +408,7 @@ export class LutronPicoPlatform
   }
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms / 1000}s`)), ms)
     timer.unref?.()
