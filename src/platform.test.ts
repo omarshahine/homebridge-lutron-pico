@@ -10,6 +10,7 @@ const reconfigureBridge = vi.fn().mockResolvedValue(undefined)
 const subscribe = vi.fn().mockResolvedValue(undefined)
 const getButtonGroupsFromDevice = vi.fn()
 const subscribeToButton = vi.fn()
+const subscriptionReply = { response: { Header: { StatusCode: { isSuccessful: () => true } } } }
 
 const connect = vi.fn().mockResolvedValue(undefined)
 
@@ -25,9 +26,11 @@ class FakeLeapClient extends EventEmitter {
 
   subscribe = async (url: string, callback: (response: unknown) => void) => {
     if (url === '/device/status/deviceheard') {
-      return subscribe(url, callback)
+      await subscribe(url, callback)
+    } else {
+      await subscribeToButton({ href: url.replace('/status/event', '') }, callback)
     }
-    return subscribeToButton({ href: url.replace('/status/event', '') }, callback)
+    return subscriptionReply
   }
 }
 
@@ -41,6 +44,10 @@ class FakeSmartBridge extends EventEmitter {
   getDeviceInfo = getDeviceInfo
   getButtonGroupsFromDevice = getButtonGroupsFromDevice
   getButtonsFromGroup = async (group: { href: string }) => [{ href: `${group.href}/button/1`, ButtonNumber: 0, Name: 'On' }]
+
+  subscribeToButton(button: { href: string }, callback: (response: unknown) => void) {
+    void this.client.subscribe(`${button.href}/status/event`, callback)
+  }
 
   async reconfigureBridge(client: FakeLeapClient) {
     this.bridgeReconfigInProgress = true
@@ -418,6 +425,7 @@ describe('partial Pico setup', () => {
       })
       await vi.advanceTimersByTimeAsync(30_000)
       expect(getDeviceInfo).toHaveBeenCalledTimes(2)
+      expect(subscribeToButton).toHaveBeenCalledTimes(picos.length * 2)
     } finally {
       bridge.close()
       jitter.mockRestore()
@@ -491,15 +499,85 @@ describe('partial Pico setup', () => {
     ])
   })
 
-  it('handles button subscription rejection during initial setup or a transport disconnect', async () => {
-    const refusal = new Error('connect ECONNREFUSED')
-    subscribeToButton.mockRejectedValueOnce(refusal)
+  it.each(['initial setup', 'transport disconnect', 'reconfiguration', 'deviceheard-only failure'] as const)(
+    'recovers failed subscriptions after %s without another discovery',
+    async (path) => {
+      const refusal = new Error('connect ECONNREFUSED')
+      const rejectSubscriptions = () => {
+        if (path === 'reconfiguration') {
+          // A live socket can accept the request but leave it unanswered.
+          subscribeToButton.mockReturnValueOnce(new Promise(() => {}))
+          subscribe.mockReturnValueOnce(new Promise(() => {}))
+        } else {
+          if (path !== 'deviceheard-only failure') {
+            subscribeToButton.mockRejectedValueOnce(refusal)
+          }
+          subscribe.mockRejectedValueOnce(refusal)
+        }
+      }
+      if (path === 'initial setup' || path === 'deviceheard-only failure') {
+        rejectSubscriptions()
+      }
+      const { platform } = await startMixedSetup(0)
+      const bridge = platform.bridgeMgr.get(BRIDGE_ID)
+      if (path === 'transport disconnect') {
+        rejectSubscriptions()
+        bridge.emit('disconnected')
+        await vi.advanceTimersByTimeAsync(0)
+      } else if (path === 'reconfiguration') {
+        rejectSubscriptions()
+        const attempt = platform.handleBridgeDiscovery(bridgeInfo)
+        await vi.advanceTimersByTimeAsync(10_000)
+        await attempt
+      }
+
+      const attempts = path === 'reconfiguration' ? 1 : 0
+      expect(reconfigureBridge).toHaveBeenCalledTimes(attempts)
+      const buttonCalls = subscribeToButton.mock.calls.length
+      const heardCalls = subscribe.mock.calls.length
+      await vi.advanceTimersByTimeAsync(9_999)
+      expect(reconfigureBridge).toHaveBeenCalledTimes(attempts)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(reconfigureBridge).toHaveBeenCalledTimes(attempts + 1)
+      expect(subscribe).toHaveBeenCalledTimes(heardCalls + 1)
+      const restored = subscribeToButton.mock.calls.slice(buttonCalls)
+      expect(restored.map(([button]) => button.href)).toEqual([
+        '/buttongroup/1/button/1',
+        '/buttongroup/2/button/1',
+        '/buttongroup/3/button/1',
+      ])
+      for (const [button, deliver] of restored) {
+        deliver({ Body: { ButtonStatus: { Button: button, ButtonEvent: { EventType: 'Press' } } } })
+      }
+      for (const device of [healthy, cached, added]) {
+        expect(platform.accessories.get(device.SerialNumber).updateValue).toHaveBeenCalledTimes(1)
+      }
+      await vi.advanceTimersByTimeAsync(300_000)
+      expect(reconfigureBridge).toHaveBeenCalledTimes(attempts + 1)
+    },
+  )
+
+  it('expedites rediscovery during long backoff without overlapping a reconnect', async () => {
     const { platform } = await startMixedSetup(0)
-    expect(platform.log.error).toHaveBeenCalledWith(expect.stringContaining('Failed to subscribe'))
-    subscribeToButton.mockRejectedValueOnce(refusal)
-    platform.bridgeMgr.get(BRIDGE_ID).emit('disconnected')
-    await vi.advanceTimersByTimeAsync(0)
-    expect(platform.log.error).toHaveBeenCalledWith(expect.stringContaining('Failed to re-subscribe'))
+    const refusal = new Error('connect ECONNREFUSED')
+    reconfigureBridge.mockRejectedValueOnce(refusal).mockRejectedValueOnce(refusal)
+    await platform.handleBridgeDiscovery(bridgeInfo)
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(reconfigureBridge).toHaveBeenCalledTimes(2)
+
+    let finishReconnect: () => void = () => {}
+    reconfigureBridge.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      finishReconnect = resolve
+    }))
+    await vi.advanceTimersByTimeAsync(12_000)
+    expect(reconfigureBridge).toHaveBeenCalledTimes(2)
+    const expedited = platform.handleBridgeDiscovery(bridgeInfo)
+    await platform.handleBridgeDiscovery(bridgeInfo)
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(reconfigureBridge).toHaveBeenCalledTimes(3)
+    finishReconnect()
+    await expedited
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('retries failed cached and new Picos without touching the working Pico', async () => {
@@ -590,7 +668,7 @@ describe('partial Pico setup', () => {
 
     getButtonGroupsFromDevice.mockImplementation(async device => buttonGroup(device))
     await platform.handleBridgeDiscovery(bridgeInfo)
-    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(10_000)
     expect(getDeviceInfo).toHaveBeenCalledTimes(8)
     expect(platform.wiredBridges.has(BRIDGE_ID)).toBe(true)
     expect(platform.accessories.has(added.SerialNumber)).toBe(true)
