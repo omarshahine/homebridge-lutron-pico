@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The plugin automatically reconnects after a bridge outage and restores Pico
+  button events and new-device discovery without restarting Homebridge.
 - Pico setup retries failed accessories after a partial startup while working
   remotes stay active. Individual device reads time out after 30 seconds so
   a stalled request can be retried.

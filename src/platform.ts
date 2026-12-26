@@ -41,8 +41,10 @@ interface BridgeReconnect {
 }
 
 interface BridgeSubscription {
-  callback: (response: Response) => void
+  callback?: (response: Response) => void
   ready: Promise<boolean>
+  refused?: boolean
+  retry?: ReturnType<typeof setTimeout>
 }
 
 export enum DeviceWireResultType {
@@ -70,6 +72,8 @@ const BRIDGE_RETRY_MAX_SECONDS = 300
 // The LEAP client normally times out unanswered requests after 5s, but a
 // socket close can clear their timeouts without settling the promises.
 const BRIDGE_SUBSCRIBE_TIMEOUT_MS = 10_000
+const REFUSED_SUBSCRIPTION_RETRY_MS = 300_000
+const TRANSIENT_CLIENT_STATUS_CODES = new Set([408, 409, 423, 425, 429])
 
 // Backoff for failed inventory reads and incomplete Pico setup.
 const DEVICE_WIRE_RETRY_DELAYS_SECONDS = [10, 30, 60, 120, 300, 300]
@@ -120,6 +124,7 @@ export class LutronPicoPlatform
   private bridgeAddresses = new Map<string, BridgeNetInfo>()
   private reconnectingBridges = new Map<string, BridgeReconnect>()
   private subscriptions = new WeakMap<LeapClient, Map<string, BridgeSubscription>>()
+  private refusedSubscriptions = new Set<string>()
 
   constructor(public readonly log: Logging, public readonly config: PlatformConfig, public readonly api: API) {
     super()
@@ -217,7 +222,7 @@ export class LutronPicoPlatform
     this.subscribeToDeviceHeard(bridge)
     bridge.on('disconnected', () => {
       // Clear subscription state before the Pico disconnect handlers run.
-      this.subscriptions.delete(bridge.client)
+      this.clearBridgeSubscriptions(bridge.client)
       // lutron-leap also emits this event while swapping clients on mDNS rediscovery.
       if (!bridge.bridgeReconfigInProgress) {
         this.disconnectedBridges.add(bridgeID)
@@ -271,6 +276,7 @@ export class LutronPicoPlatform
       const client = this.createBridgeClient(bridgeInfo)
       // lutron-leap drops its ping timer handle during reconfiguration.
       // Close first to clear that timer. Reconfiguration drains the old client.
+      this.clearBridgeSubscriptions(bridge.client)
       bridge.close()
       await bridge.reconfigureBridge(client)
 
@@ -317,6 +323,7 @@ export class LutronPicoPlatform
     this.wiringInFlight.add(bridgeID)
     const fullScan = this.fullScanRequested.delete(bridgeID)
     let inventoryFetched = false
+    const client = bridge.client
 
     withTimeout(bridge.getDeviceInfo(), DEVICE_FETCH_TIMEOUT_MS, 'device inventory fetch').then(async (devices: DeviceDefinition[]) => {
       // lutron-leap resolves a failed /device read as an empty list. A live
@@ -325,6 +332,14 @@ export class LutronPicoPlatform
         throw new Error('bridge returned an empty device inventory (still booting?)')
       }
       inventoryFetched = true
+      if (fullScan && client === bridge.client) {
+        const serials = new Set(devices.map(device => String(device.SerialNumber)))
+        for (const accessory of this.accessories.values()) {
+          if (accessory.context.bridgeID === bridgeID && !serials.has(String(accessory.context.device?.SerialNumber))) {
+            PicoRemote.detach(accessory)
+          }
+        }
+      }
       const pending = this.pendingDevices.get(bridgeID)
       const candidates = !fullScan && pending
         ? devices.filter(device => pending.has(device.SerialNumber))
@@ -412,11 +427,30 @@ export class LutronPicoPlatform
     }
   }
 
+  private clearBridgeSubscriptions(client: LeapClient): void {
+    for (const subscription of this.subscriptions.get(client)?.values() ?? []) {
+      clearTimeout(subscription.retry)
+    }
+    this.subscriptions.delete(client)
+  }
+
+  removeBridgeSubscription(bridge: SmartBridge, url: string): void {
+    const subscription = this.subscriptions.get(bridge.client)?.get(url)
+    if (subscription) {
+      // LEAP has no unsubscribe API. Leave a successful registration in place
+      // with no listener so it can be reused if the Pico returns on this socket.
+      subscription.callback = undefined
+      clearTimeout(subscription.retry)
+    }
+    this.refusedSubscriptions.delete(`${bridge.bridgeID}:${url}`)
+  }
+
   subscribeToBridge(
     bridge: SmartBridge,
     url: string,
     callback: (response: Response) => void,
     onError: (error: unknown) => void,
+    onSubscribed?: () => void,
   ): Promise<boolean> {
     const { client, bridgeID } = bridge
     let subscriptions = this.subscriptions.get(client)
@@ -425,29 +459,59 @@ export class LutronPicoPlatform
       this.subscriptions.set(client, subscriptions)
     }
     const existing = subscriptions.get(url)
-    if (existing) {
+    if (existing && (existing.callback || !existing.refused)) {
       existing.callback = callback
       return existing.ready
     }
 
+    const refusalKey = `${bridgeID}:${url}`
+    const isCurrent = () => client === bridge.client && this.subscriptions.get(client)?.get(url) === subscription
     const subscription: BridgeSubscription = {
       callback,
-      ready: withTimeout(client.subscribe(url, response => subscription.callback(response)), BRIDGE_SUBSCRIBE_TIMEOUT_MS, url)
+      ready: withTimeout(client.subscribe(url, response => subscription.callback?.(response)), BRIDGE_SUBSCRIBE_TIMEOUT_MS, url)
         .then(({ response }) => {
-          if (!response.Header.StatusCode?.isSuccessful()) {
-            throw new Error(`Bridge rejected subscription to ${url}`)
+          const status = response.Header.StatusCode
+          if (status?.isSuccessful()) {
+            if (isCurrent()) {
+              this.refusedSubscriptions.delete(refusalKey)
+              onSubscribed?.()
+            }
+            return true
+          }
+          const code = status?.code
+          const error = new Error(`Bridge rejected subscription to ${url} (${code ?? 'no status'})`)
+          if (code === undefined || code < 400 || code >= 500 || TRANSIENT_CLIENT_STATUS_CODES.has(code)) {
+            throw error
+          }
+
+          // An explicit endpoint refusal does not mean the connection is down.
+          // Recheck just this URL in case a booting bridge refused it temporarily.
+          subscription.refused = true
+          if (isCurrent() && subscription.callback) {
+            if (!this.refusedSubscriptions.has(refusalKey)) {
+              onError(error)
+              this.refusedSubscriptions.add(refusalKey)
+            }
+            subscription.retry = setTimeout(() => {
+              if (isCurrent() && subscription.callback) {
+                subscriptions.delete(url)
+                this.subscribeToBridge(bridge, url, subscription.callback, onError, onSubscribed)
+              }
+            }, REFUSED_SUBSCRIPTION_RETRY_MS)
+            subscription.retry.unref?.()
           }
           return true
         })
         .catch((error) => {
+          if (!isCurrent() || !subscription.callback) {
+            return true
+          }
           onError(error)
-          if (client === bridge.client && this.subscriptions.get(client) === subscriptions) {
-            const reconnect = this.reconnectingBridges.get(bridgeID)
-            if (reconnect) {
-              reconnect.subscriptionFailed = true
-            } else {
-              this.scheduleReconnect(bridge, this.beginReconnect(bridgeID), error)
-            }
+          const reconnect = this.reconnectingBridges.get(bridgeID)
+          if (reconnect) {
+            reconnect.subscriptionFailed = true
+          } else {
+            this.scheduleReconnect(bridge, this.beginReconnect(bridgeID), error)
           }
           return false
         }),
@@ -457,7 +521,6 @@ export class LutronPicoPlatform
   }
 
   private subscribeToDeviceHeard(bridge: SmartBridge): void {
-    const client = bridge.client
     this.subscribeToBridge(
       bridge,
       '/device/status/deviceheard',
@@ -465,14 +528,13 @@ export class LutronPicoPlatform
       (error) => {
         this.log.warn(`Failed to subscribe to /device/status/deviceheard on bridge ${bridge.bridgeID}: ${error}`)
       },
-    ).then((ready) => {
-      if (ready) {
+      () => {
         this.log.debug(`Subscribed to /device/status/deviceheard on bridge ${bridge.bridgeID}`)
-        if (client === bridge.client && !this.reconnectingBridges.has(bridge.bridgeID)) {
+        if (!this.reconnectingBridges.has(bridge.bridgeID)) {
           this.resumeExhaustedSetup(bridge)
         }
-      }
-    })
+      },
+    )
   }
 
   private handleDeviceHeard(bridge: SmartBridge, response: Response): void {

@@ -61,8 +61,8 @@ const BUTTON_MAP = new Map<string, Map<number, { label: string, index: number }>
 // Reconfiguration can drain an in-flight LEAP read without settling it.
 const DEVICE_READ_TIMEOUT_MS = 30_000
 
-const HANDLER_KEY_DISCONNECT = '__lpDisconnectHandler'
-const HANDLER_KEY_UNSOLICITED = '__lpUnsolicitedHandler'
+const DETACH = Symbol('detach Pico subscriptions')
+type SubscribedAccessory = PlatformAccessory & { [DETACH]?: (retire: boolean) => void }
 
 export class PicoRemote {
   private services: Map<string, Service> = new Map()
@@ -211,6 +211,12 @@ export class PicoRemote {
     return { kind: DeviceWireResultType.Success, activate: () => this.activate(fullName, supportedButtons) }
   }
 
+  static detach(accessory: PlatformAccessory): void {
+    const subscribed = accessory as SubscribedAccessory
+    subscribed[DETACH]?.(true)
+    delete subscribed[DETACH]
+  }
+
   private activate(fullName: string, buttons: ButtonDefinition[]): void {
     for (const button of buttons) {
       this.platform.log.debug(`Subscribing ${fullName} to ${button.href}`)
@@ -219,13 +225,9 @@ export class PicoRemote {
       })
     }
 
-    // One disconnect handler per accessory. If initialize() runs again (e.g.
-    // after a deviceheard refresh), we replace it instead of stacking another.
-    const accAny = this.accessory as unknown as Record<string, unknown>
-    const prevDisconnect = accAny[HANDLER_KEY_DISCONNECT] as ((..._args: any[]) => void) | undefined
-    if (prevDisconnect) {
-      this.bridge.removeListener('disconnected', prevDisconnect)
-    }
+    // Replace old listeners when a full inventory refresh reinitializes a Pico.
+    const accessory = this.accessory as SubscribedAccessory
+    accessory[DETACH]?.(false)
     const onDisconnect = () => {
       this.platform.log.info(`Bridge disconnected; re-subscribing ${buttons.length} button(s) on ${fullName}`)
       for (const button of buttons) {
@@ -236,16 +238,17 @@ export class PicoRemote {
       }
     }
     this.bridge.on('disconnected', onDisconnect)
-    accAny[HANDLER_KEY_DISCONNECT] = onDisconnect
-
-    // Same idea for the platform-level unsolicited fallback.
-    const prevUnsolicited = accAny[HANDLER_KEY_UNSOLICITED] as ((..._args: any[]) => void) | undefined
-    if (prevUnsolicited) {
-      this.platform.removeListener('unsolicited', prevUnsolicited)
-    }
     const onUnsolicited = this.handleUnsolicited.bind(this)
     this.platform.on('unsolicited', onUnsolicited)
-    accAny[HANDLER_KEY_UNSOLICITED] = onUnsolicited
+    accessory[DETACH] = (retire) => {
+      this.bridge.removeListener('disconnected', onDisconnect)
+      this.platform.removeListener('unsolicited', onUnsolicited)
+      if (retire) {
+        for (const button of buttons) {
+          this.platform.removeBridgeSubscription(this.bridge, `${button.href}/status/event`)
+        }
+      }
+    }
   }
 
   private handleEvent(response: Response): void {
