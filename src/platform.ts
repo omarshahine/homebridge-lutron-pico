@@ -52,6 +52,10 @@ export type DeviceWireResult =
 // cover fast and slow pairers without forcing a Homebridge restart.
 const NEW_DEVICE_REFRESH_DELAYS_SECONDS = [30, 90, 240]
 
+// Keep retrying failed bridge reconnections with a capped delay.
+const BRIDGE_RETRY_MIN_SECONDS = 10
+const BRIDGE_RETRY_MAX_SECONDS = 300
+
 // Backoff for failed inventory reads and incomplete Pico setup.
 const DEVICE_WIRE_RETRY_DELAYS_SECONDS = [10, 30, 60, 120, 300, 300]
 
@@ -98,6 +102,8 @@ export class LutronPicoPlatform
   // A full refresh can discover newly paired Picos outside the retry list.
   private fullScanRequested = new Set<string>()
   private disconnectedBridges = new Set<string>()
+  // Keep the latest address while one reconfiguration is running or waiting.
+  private reconnectingBridges = new Map<string, BridgeNetInfo>()
 
   constructor(public readonly log: Logging, public readonly config: PlatformConfig, public readonly api: API) {
     super()
@@ -119,7 +125,11 @@ export class LutronPicoPlatform
       log.info('Finished launching; starting up automatic discovery')
 
       this.finder = new BridgeFinder()
-      this.finder.on('discovered', this.handleBridgeDiscovery.bind(this))
+      this.finder.on('discovered', (bridgeInfo) => {
+        this.handleBridgeDiscovery(bridgeInfo).catch((error) => {
+          log.error('Could not connect to discovered hub:', error)
+        })
+      })
       this.finder.on('failed', (error) => {
         log.error('Could not connect to discovered hub:', error)
       })
@@ -149,16 +159,18 @@ export class LutronPicoPlatform
   // ----- private bridge / device handling -----
 
   private async handleBridgeDiscovery(bridgeInfo: BridgeNetInfo) {
-    let replaceClient = false
     const bridgeID = bridgeInfo.bridgeid.toLowerCase()
-
-    if (this.bridgeMgr.has(bridgeID)) {
-      if (this.bridgeMgr.get(bridgeID)!.bridgeReconfigInProgress === true) {
+    const knownBridge = this.bridgeMgr.get(bridgeID)
+    if (knownBridge) {
+      if (this.reconnectingBridges.has(bridgeID)) {
+        this.reconnectingBridges.set(bridgeID, bridgeInfo)
         this.log.info('Bridge', bridgeInfo.bridgeid, 'reconfiguration in progress; skipping.')
         return
       }
       this.log.info('Bridge', bridgeInfo.bridgeid, 'already known; reusing connection.')
-      replaceClient = true
+      this.reconnectingBridges.set(bridgeID, bridgeInfo)
+      await this.reconnectBridge(knownBridge, BRIDGE_RETRY_MIN_SECONDS)
+      return
     }
 
     if (!this.secrets.has(bridgeID)) {
@@ -166,43 +178,67 @@ export class LutronPicoPlatform
       return
     }
 
-    const these = this.secrets.get(bridgeID)!
-    const client = new LeapClient(bridgeInfo.ipAddr, LEAP_PORT, these.ca, these.key, these.cert)
-
-    if (replaceClient) {
-      const bridge = this.bridgeMgr.get(bridgeID)!
-      this.log.info('Bridge', bridgeInfo.bridgeid, 'entering reconfiguration')
-      await bridge.reconfigureBridge(client)
-      this.log.info('Bridge', bridgeInfo.bridgeid, 'exit reconfiguration')
-
-      // Wired Picos re-subscribe through their existing disconnect handlers.
-      // Routine mDNS reconfiguration must leave partial setup on its timed backoff.
-      if (this.pendingDevices.has(bridgeID)) {
-        this.resumeExhaustedSetup(bridge)
-      } else if (!this.wiredBridges.has(bridgeID)) {
-        this.log.info('Bridge', bridgeInfo.bridgeid, 'has incomplete Pico setup; retrying device setup')
-        this.processAllDevices(bridge, undefined, true)
+    const client = this.createBridgeClient(bridgeInfo)
+    const bridge = new SmartBridge(bridgeID, client)
+    bridge.setMaxListeners(400)
+    this.bridgeMgr.set(bridge.bridgeID, bridge)
+    bridge.on('unsolicited', this.handleUnsolicitedMessage.bind(this))
+    // The bridge only pushes /device/status/deviceheard updates to clients
+    // that explicitly subscribe. Without this call, the bridge stays silent
+    // when a new Pico is paired and the inventory refresh below only runs
+    // once on startup — so new Picos require a Homebridge restart to appear.
+    // Re-subscribe on every reconnect because the LEAP client clears its
+    // subscription state when the socket closes.
+    this.subscribeToDeviceHeard(bridge)
+    bridge.on('disconnected', () => {
+      // lutron-leap also emits this event while swapping clients on mDNS rediscovery.
+      if (!bridge.bridgeReconfigInProgress) {
+        this.disconnectedBridges.add(bridgeID)
       }
-    } else {
-      const bridge = new SmartBridge(bridgeID, client)
-      bridge.setMaxListeners(400)
-      this.bridgeMgr.set(bridge.bridgeID, bridge)
-      bridge.on('unsolicited', this.handleUnsolicitedMessage.bind(this))
-      // The bridge only pushes /device/status/deviceheard updates to clients
-      // that explicitly subscribe. Without this call, the bridge stays silent
-      // when a new Pico is paired and the inventory refresh below only runs
-      // once on startup — so new Picos require a Homebridge restart to appear.
-      // Re-subscribe on every reconnect because the LEAP client clears its
-      // subscription state when the socket closes.
       this.subscribeToDeviceHeard(bridge)
-      bridge.on('disconnected', () => {
-        // lutron-leap also emits this event while swapping clients on mDNS rediscovery.
-        if (!bridge.bridgeReconfigInProgress) {
-          this.disconnectedBridges.add(bridgeID)
-        }
-        this.subscribeToDeviceHeard(bridge)
-      })
-      this.processAllDevices(bridge)
+    })
+    this.processAllDevices(bridge)
+  }
+
+  private createBridgeClient(bridgeInfo: BridgeNetInfo): LeapClient {
+    const { ca, key, cert } = this.secrets.get(bridgeInfo.bridgeid.toLowerCase())!
+    return new LeapClient(bridgeInfo.ipAddr, LEAP_PORT, ca, key, cert)
+  }
+
+  private async reconnectBridge(bridge: SmartBridge, retrySeconds: number): Promise<void> {
+    const { bridgeID } = bridge
+    const bridgeInfo = this.reconnectingBridges.get(bridgeID)!
+    this.log.info('Bridge', bridgeInfo.bridgeid, 'entering reconfiguration')
+    try {
+      const client = this.createBridgeClient(bridgeInfo)
+      // lutron-leap drops its ping timer handle during reconfiguration.
+      // Close first to clear that timer. Reconfiguration drains the old client.
+      bridge.close()
+      await bridge.reconfigureBridge(client)
+    } catch (error) {
+      // lutron-leap only clears this flag and emits disconnected on success.
+      bridge.bridgeReconfigInProgress = false
+      this.disconnectedBridges.add(bridgeID)
+      this.log.warn('Bridge', bridgeInfo.bridgeid, `reconfiguration failed; retrying in ${retrySeconds}s:`, error)
+      const timer = setTimeout(() => {
+        this.reconnectBridge(bridge, Math.min(retrySeconds * 2, BRIDGE_RETRY_MAX_SECONDS)).catch((error) => {
+          this.log.error('Could not reconnect to discovered hub:', error)
+        })
+      }, retrySeconds * 1000)
+      timer.unref?.()
+      return
+    }
+
+    this.reconnectingBridges.delete(bridgeID)
+    this.log.info('Bridge', bridgeInfo.bridgeid, 'exit reconfiguration')
+
+    // Wired Picos re-subscribe through their existing disconnect handlers.
+    // Routine mDNS reconfiguration must leave partial setup on its timed backoff.
+    if (this.pendingDevices.has(bridgeID)) {
+      this.resumeExhaustedSetup(bridge)
+    } else if (!this.wiredBridges.has(bridgeID)) {
+      this.log.info('Bridge', bridgeInfo.bridgeid, 'has incomplete Pico setup; retrying device setup')
+      this.processAllDevices(bridge, undefined, true)
     }
   }
 
