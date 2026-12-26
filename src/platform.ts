@@ -6,6 +6,7 @@ import type {
   Response,
 } from 'lutron-leap'
 import type TypedEmitter from 'typed-emitter'
+import type { TLSSocket } from 'node:tls'
 
 import { EventEmitter } from 'node:events'
 import process from 'node:process'
@@ -43,7 +44,6 @@ interface BridgeReconnect {
 interface BridgeSubscription {
   callback?: (response: Response) => void
   ready: Promise<boolean>
-  refused?: boolean
   retry?: ReturnType<typeof setTimeout>
 }
 
@@ -69,6 +69,7 @@ const NEW_DEVICE_REFRESH_DELAYS_SECONDS = [30, 90, 240]
 // Keep retrying failed bridge reconnections with a capped delay.
 const BRIDGE_RETRY_MIN_SECONDS = 10
 const BRIDGE_RETRY_MAX_SECONDS = 300
+const BRIDGE_CONNECT_TIMEOUT_MS = 5_000
 // The LEAP client normally times out unanswered requests after 5s, but a
 // socket close can clear their timeouts without settling the promises.
 const BRIDGE_SUBSCRIBE_TIMEOUT_MS = 10_000
@@ -95,6 +96,23 @@ const PICO_DEVICE_TYPES = new Set([
   'Pico4ButtonZone',
   'PaddleSwitchPico',
 ])
+
+class DeadlineLeapClient extends LeapClient {
+  private connectionAttempt?: Promise<void>
+
+  override connect(): Promise<void> {
+    this.connectionAttempt ??= withTimeout(super.connect(), BRIDGE_CONNECT_TIMEOUT_MS, 'LEAP connection', () => {
+      // close() only ends writes in lutron-leap. Destroy the underlying
+      // socket so a stalled handshake cannot complete during a later attempt.
+      const { socket } = this as unknown as { socket?: TLSSocket }
+      this.close()
+      socket?.destroy()
+    }).finally(() => {
+      this.connectionAttempt = undefined
+    })
+    return this.connectionAttempt
+  }
+}
 
 export class LutronPicoPlatform
   extends (EventEmitter as new () => TypedEmitter<PlatformEvents>)
@@ -234,7 +252,7 @@ export class LutronPicoPlatform
 
   private createBridgeClient(bridgeInfo: BridgeNetInfo): LeapClient {
     const { ca, key, cert } = this.secrets.get(bridgeInfo.bridgeid.toLowerCase())!
-    return new LeapClient(bridgeInfo.ipAddr, LEAP_PORT, ca, key, cert)
+    return new DeadlineLeapClient(bridgeInfo.ipAddr, LEAP_PORT, ca, key, cert)
   }
 
   private beginReconnect(bridgeID: string): BridgeReconnect {
@@ -323,7 +341,6 @@ export class LutronPicoPlatform
     this.wiringInFlight.add(bridgeID)
     const fullScan = this.fullScanRequested.delete(bridgeID)
     let inventoryFetched = false
-    const client = bridge.client
 
     withTimeout(bridge.getDeviceInfo(), DEVICE_FETCH_TIMEOUT_MS, 'device inventory fetch').then(async (devices: DeviceDefinition[]) => {
       // lutron-leap resolves a failed /device read as an empty list. A live
@@ -332,14 +349,6 @@ export class LutronPicoPlatform
         throw new Error('bridge returned an empty device inventory (still booting?)')
       }
       inventoryFetched = true
-      if (fullScan && client === bridge.client) {
-        const serials = new Set(devices.map(device => String(device.SerialNumber)))
-        for (const accessory of this.accessories.values()) {
-          if (accessory.context.bridgeID === bridgeID && !serials.has(String(accessory.context.device?.SerialNumber))) {
-            PicoRemote.detach(accessory)
-          }
-        }
-      }
       const pending = this.pendingDevices.get(bridgeID)
       const candidates = !fullScan && pending
         ? devices.filter(device => pending.has(device.SerialNumber))
@@ -429,20 +438,10 @@ export class LutronPicoPlatform
 
   private clearBridgeSubscriptions(client: LeapClient): void {
     for (const subscription of this.subscriptions.get(client)?.values() ?? []) {
-      clearTimeout(subscription.retry)
-    }
-    this.subscriptions.delete(client)
-  }
-
-  removeBridgeSubscription(bridge: SmartBridge, url: string): void {
-    const subscription = this.subscriptions.get(bridge.client)?.get(url)
-    if (subscription) {
-      // LEAP has no unsubscribe API. Leave a successful registration in place
-      // with no listener so it can be reused if the Pico returns on this socket.
       subscription.callback = undefined
       clearTimeout(subscription.retry)
     }
-    this.refusedSubscriptions.delete(`${bridge.bridgeID}:${url}`)
+    this.subscriptions.delete(client)
   }
 
   subscribeToBridge(
@@ -459,7 +458,7 @@ export class LutronPicoPlatform
       this.subscriptions.set(client, subscriptions)
     }
     const existing = subscriptions.get(url)
-    if (existing && (existing.callback || !existing.refused)) {
+    if (existing) {
       existing.callback = callback
       return existing.ready
     }
@@ -486,7 +485,6 @@ export class LutronPicoPlatform
 
           // An explicit endpoint refusal does not mean the connection is down.
           // Recheck just this URL in case a booting bridge refused it temporarily.
-          subscription.refused = true
           if (isCurrent() && subscription.callback) {
             if (!this.refusedSubscriptions.has(refusalKey)) {
               onError(error)
@@ -610,9 +608,12 @@ export class LutronPicoPlatform
   }
 }
 
-export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+export function withTimeout<T>(promise: Promise<T>, ms: number, what: string, onTimeout?: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms / 1000}s`)), ms)
+    const timer = setTimeout(() => {
+      onTimeout?.()
+      reject(new Error(`${what} timed out after ${ms / 1000}s`))
+    }, ms)
     timer.unref?.()
     promise.then(
       (value) => {
