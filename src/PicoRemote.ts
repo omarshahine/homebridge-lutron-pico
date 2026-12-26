@@ -214,11 +214,9 @@ export class PicoRemote {
   private activate(fullName: string, buttons: ButtonDefinition[]): void {
     for (const button of buttons) {
       this.platform.log.debug(`Subscribing ${fullName} to ${button.href}`)
-      try {
-        this.bridge.subscribeToButton(button, this.handleEvent.bind(this))
-      } catch (e) {
-        this.platform.log.error(`Failed to subscribe ${fullName} (${button.href}): ${e}. Button presses on this Pico will not reach HomeKit.`)
-      }
+      this.platform.subscribeToBridge(this.bridge, `${button.href}/status/event`, this.handleEvent.bind(this), (e) => {
+        this.platform.log.error(`Failed to subscribe ${fullName} (${button.href}): ${e}.`)
+      })
     }
 
     // One disconnect handler per accessory. If initialize() runs again (e.g.
@@ -232,11 +230,9 @@ export class PicoRemote {
       this.platform.log.info(`Bridge disconnected; re-subscribing ${buttons.length} button(s) on ${fullName}`)
       for (const button of buttons) {
         this.platform.log.debug(`Re-subscribing ${button.href} after disconnect`)
-        try {
-          this.bridge.subscribeToButton(button, this.handleEvent.bind(this))
-        } catch (e) {
+        this.platform.subscribeToBridge(this.bridge, `${button.href}/status/event`, this.handleEvent.bind(this), (e) => {
           this.platform.log.error(`Failed to re-subscribe ${button.href} on ${fullName} after disconnect: ${e}`)
-        }
+        })
       }
     }
     this.bridge.on('disconnected', onDisconnect)
